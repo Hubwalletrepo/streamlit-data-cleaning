@@ -1,91 +1,65 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Any, Tuple
+import calendar
 
 import pandas as pd
+from pandas.tseries.offsets import MonthEnd
 
 
-# ============================================================
-# CONFIG — paste your real lists here from notebook
-# ============================================================
-
-# Internal agent Sales IDs allowed when numeric
-INTERNAL_SALES_IDS = {
-    # Example placeholders:
-    # "1001", "1002", ...
-}
-
-# Hard remove Sales IDs (Zoho)
-ZOHO_HARD_REMOVE_SALES_IDS = {
-    # Example: "is20"
-}
-
-# Zoho Account Statuses to remove (case-insensitive)
-ZOHO_INVALID_STATUSES = {
-    "closed", "declined", "n/a", "", "nan", "none"
-}
-
-# Remove these agent IDs from zoho_final_kept (example list IS20…IS24)
-ZOHO_REMOVE_AGENT_IDS_FINAL = {
-    "IS20", "IS21", "IS22", "IS23", "IS24"
-}
-
-# TSYS hard remove agent ids/patterns
-TSYS_HARD_REMOVE_AGENT_IDS = {
-    # Example: "IS02"
-}
-
-# Fiserv hard remove agent ids/patterns
-FISERV_HARD_REMOVE_AGENT_IDS = {
-    # Example: "IS02"
-}
-
-# MEX exclusion list(s)
-MEX_EXCLUDE_SALES_REP_LIST_STEP1 = [
-    # Example: "HUBW-0000000006", ...
-]
-MEX_EXCLUDE_SALES_REP_LIST_OUTPUT = [
-    # Second list for standalone MEX output
-]
-
-# Columns used to reinstate closed MEX rows if any activity exists
-MEX_ACTIVITY_COLS = [
-    "total_settle_tickets",
-    "net_settle_volume",
-    "merchant_total_revenue",
-    "STW_total_residual",
-]
-
-# Revenue columns used for Step1 mapping into Zoho_keep_TSYS
-MEX_STEP1_REV_COLS = [
-    "visa_base_rate_discount_rev",
-    "mc_base_rate_discount_rev",
-    "disc_base_rate_discount_rev",
-    "amex_base_rate_discount_rev",
+# ---------------------------
+# Constants
+# ---------------------------
+MONTH_LIST = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
 ]
 
 
-# ============================================================
-# Helpers
-# ============================================================
-
-def read_any(path: Path) -> pd.DataFrame:
-    suffix = path.suffix.lower()
-    if suffix == ".csv":
-        return pd.read_csv(path)
-    if suffix in (".xlsx", ".xls"):
-        return pd.read_excel(path, engine="openpyxl")
-    raise ValueError(f"Unsupported file type: {path.name}")
+# ---------------------------
+# Date logic
+# ---------------------------
+def end_of_selected_month(selected_month: str, selected_year: int) -> pd.Timestamp:
+    month_number = MONTH_LIST.index(selected_month) + 1
+    last_day = calendar.monthrange(int(selected_year), month_number)[1]
+    return pd.Timestamp(f"{selected_year}-{month_number:02d}-{last_day}")
 
 
-def to_dt(df: pd.DataFrame, cols) -> None:
+# ---------------------------
+# IO helpers
+# ---------------------------
+def read_csv_safe(path: Path, skiprows: int = 0) -> pd.DataFrame:
+    # IMPORTANT: dtype=str prevents merchant numbers from becoming floats -> scientific notation later.
+    return pd.read_csv(path, skiprows=skiprows, dtype=str)
+
+
+def read_xlsx_safe(path: Path, skiprows: int = 0, dtype: dict | None = None) -> pd.DataFrame:
+    return pd.read_excel(path, skiprows=skiprows, dtype=dtype, engine="openpyxl")
+
+
+# ---------------------------
+# Cleaning helpers
+# ---------------------------
+def safe_lower(series: pd.Series) -> pd.Series:
+    return series.fillna("").astype(str).str.strip().str.lower()
+
+
+def to_dt(df: pd.DataFrame, cols: list[str]) -> None:
     for c in cols:
         if c in df.columns:
             df[c] = pd.to_datetime(df[c], errors="coerce")
 
 
-def clean_id_series(s: pd.Series) -> pd.Series:
+def clean_id_numeric_digits_only(s: pd.Series) -> pd.Series:
+    s = s.astype("string").str.strip()
+    s = s.str.replace(r"\.0+$", "", regex=True)
+    s = s.str.replace(r"\D+", "", regex=True)  # keep digits only
+    s = s.replace("", pd.NA)
+    return s
+
+
+def clean_mid(s: pd.Series) -> pd.Series:
     s = s.astype("string").str.strip()
     s = s.str.replace(r"\.0+$", "", regex=True)
     s = s.str.replace(r"\s+", "", regex=True)
@@ -93,457 +67,586 @@ def clean_id_series(s: pd.Series) -> pd.Series:
     return s
 
 
-def digits_only(s: pd.Series) -> pd.Series:
-    return s.astype("string").str.extract(r"(\d+)")[0]
+# ---------------------------
+# Export helpers (FIX NaN + scientific notation)
+# ---------------------------
+def force_text(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    """
+    Force columns to Excel-safe text (no scientific notation) and keep blanks as ''.
+    """
+    df = df.copy()
+    for c in cols:
+        if c in df.columns:
+            df[c] = (
+                df[c]
+                .astype("string")
+                .fillna("")
+                .str.replace(r"\.0+$", "", regex=True)
+                .str.strip()
+            )
+    return df
 
 
-def safe_lower_str(s: pd.Series) -> pd.Series:
-    return s.fillna("").astype(str).str.strip().str.lower()
+def blanks_to_empty_strings(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Convert NA/NaN to empty strings for ALL columns (Excel-friendly).
+    NOTE: This will make the DF string-typed, so only use on export copies.
+    """
+    df = df.copy()
+    df = df.astype("string")
+    return df.fillna("")
 
 
-def mex_clean(MEX: pd.DataFrame, exclude_list: list) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    MEX = MEX.copy()
-    if "sales_rep_number" in MEX.columns:
-        MEX["sales_rep_number"] = MEX["sales_rep_number"].astype(str).str.strip()
-    else:
-        MEX["sales_rep_number"] = ""
-
-    removed_mex = pd.DataFrame(columns=MEX.columns)
-
-    # remove excluded reps
-    mask_rep = MEX["sales_rep_number"].isin(exclude_list)
-    removed_mex = pd.concat([removed_mex, MEX.loc[mask_rep]], ignore_index=True)
-    kept = MEX.loc[~mask_rep].copy()
-
-    # move closed rows to removed
-    if "merchant_status" in kept.columns:
-        mask_closed = safe_lower_str(kept["merchant_status"]).eq("c")
-        removed_mex = pd.concat([removed_mex, kept.loc[mask_closed]], ignore_index=True)
-        kept = kept.loc[~mask_closed].copy()
-
-    # reinstate if closed and any activity > 0
-    if len(removed_mex) and "merchant_status" in removed_mex.columns:
-        closed = safe_lower_str(removed_mex["merchant_status"]).eq("c")
-        if closed.any():
-            tmp = removed_mex.loc[closed].copy()
-            # numeric activity
-            for c in MEX_ACTIVITY_COLS:
-                if c in tmp.columns:
-                    tmp[c] = pd.to_numeric(tmp[c], errors="coerce").fillna(0)
-                else:
-                    tmp[c] = 0
-            reinstate = (tmp[MEX_ACTIVITY_COLS].sum(axis=1) > 0)
-            kept = pd.concat([kept, tmp.loc[reinstate]], ignore_index=True)
-            removed_mex = pd.concat([removed_mex.loc[~closed], tmp.loc[~reinstate]], ignore_index=True)
-
-    return kept.reset_index(drop=True), removed_mex.reset_index(drop=True)
-
-
-def parse_wireless_report(WCV: pd.DataFrame) -> pd.DataFrame:
-    # rename first col to a standard name
-    first_col = WCV.columns[0]
-    colA = "Mer + wir"
-    WCV = WCV.copy()
-    WCV.rename(columns={first_col: colA}, inplace=True)
-
-    # try to find "Merchant Number" and "Account Name"
-    col_map = {str(c).strip(): c for c in WCV.columns}
-    merch_col = col_map.get("Merchant Number", None)
-    acct_col = col_map.get("Account Name", None)
-
-    # Extract merchant & count from colA pattern: 3515235(X)
-    A = WCV[colA].astype("string")
-    mid = A.str.extract(r"(\d+)")[0]
-    cnt = A.str.extract(r"\((\d+)\)")[0]  # number inside parentheses
-
-    out = pd.DataFrame({
-        "Merchant Number": mid,
-        "Account Name": WCV[acct_col].astype("string") if acct_col else "",
-        "Wireless Count": cnt,
-    })
-    out = out.dropna(subset=["Merchant Number"]).drop_duplicates(subset=["Merchant Number"], keep="first").reset_index(drop=True)
+def export_ready(df: pd.DataFrame, text_cols: list[str]) -> pd.DataFrame:
+    """
+    Make a copy suitable for Excel/CSV output:
+      - blanks become ''
+      - selected columns forced to text (prevents scientific notation)
+    """
+    out = blanks_to_empty_strings(df)
+    out = force_text(out, text_cols)
     return out
 
 
-# ============================================================
-# LEVEL 1
-# ============================================================
-
+# ---------------------------
+# STEP 1
+# ---------------------------
 def run_step1(
     input_paths: Dict[str, Path],
     selected_month: str,
     selected_year: int,
-    cutoff_date: pd.Timestamp,
-    six_months_before: pd.Timestamp,
     output_dir: Path
-) -> Dict[str, Path]:
+) -> Tuple[Dict[str, Path], Dict[str, Any]]:
+    """
+    Step 1 outputs:
+      - PASO_Output.csv
+      - MEX_Output.csv
+      - Monthyly min and anual PCI without Step1 Output.xlsx (4 tabs)
+      - Valor_1ST_level_Output.xlsx (2 tabs)
+
+    PASO_SUM removed (PASO is only S1 + S2 concat).
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # ------------------------------------------------------------
-    # B) TSYS Synoptic cleaning
-    # ------------------------------------------------------------
-    tsys = read_any(input_paths["synoptic_tsys"])
-    to_dt(tsys, ["Date Opened", "Date Closed", "Last Deposit Date"])
+    # Date logic
+    selected_month_year = end_of_selected_month(selected_month, selected_year)
+    six_months_before = selected_month_year - pd.DateOffset(months=6)
 
-    # remove if opened after cutoff
-    mask_open_after = tsys["Date Opened"] > cutoff_date
-    removed_tsys = tsys.loc[mask_open_after].copy()
-    kept_tsys = tsys.loc[~mask_open_after].copy()
+    # ---------------------------
+    # TSYS
+    # ---------------------------
+    Synoptic_Tsys = read_csv_safe(input_paths["synoptic_tsys"])
+    Synoptic_Tsys.columns = Synoptic_Tsys.columns.astype(str).str.strip()
+    to_dt(Synoptic_Tsys, ["Date Opened", "Date Closed", "Last Deposit Date"])
 
-    # reopen: closed but closed date > cutoff -> set to open
-    if "Status" in kept_tsys.columns and "Date Closed" in kept_tsys.columns:
-        is_closed = safe_lower_str(kept_tsys["Status"]).isin(["closed", "close"])
-        reopen = is_closed & (kept_tsys["Date Closed"] > cutoff_date)
-        kept_tsys.loc[reopen, "Status"] = "Open"
+    mask_remove = Synoptic_Tsys["Date Opened"] > selected_month_year
+    removed_tsys = Synoptic_Tsys.loc[mask_remove].copy()
+    kept_tsys = Synoptic_Tsys.loc[~mask_remove].copy()
 
-    # remove closed + inactive (<= six_months_before) or missing last deposit
-    if "Status" in kept_tsys.columns:
-        is_closed = safe_lower_str(kept_tsys["Status"]).isin(["closed", "close"])
-    else:
-        is_closed = pd.Series(False, index=kept_tsys.index)
-
-    last_dep = kept_tsys["Last Deposit Date"] if "Last Deposit Date" in kept_tsys.columns else pd.Series(pd.NaT, index=kept_tsys.index)
-    date_closed = kept_tsys["Date Closed"] if "Date Closed" in kept_tsys.columns else pd.Series(pd.NaT, index=kept_tsys.index)
-
-    inactive = (
-        last_dep.isna() | (last_dep <= six_months_before) |
-        date_closed.isna() | (date_closed <= six_months_before)
+    mask_reopen = (
+        safe_lower(kept_tsys["Status"]).eq("closed")
+        & (kept_tsys["Date Closed"] > selected_month_year)
     )
-    mask_remove_inactive = is_closed & inactive
-    removed_tsys = pd.concat([removed_tsys, kept_tsys.loc[mask_remove_inactive]], ignore_index=True)
-    kept_tsys = kept_tsys.loc[~mask_remove_inactive].copy()
+    kept_tsys.loc[mask_reopen, "Status"] = "Open"
 
-    # hard remove agent ids
-    if "Agent ID" in kept_tsys.columns and TSYS_HARD_REMOVE_AGENT_IDS:
-        mask_hard = kept_tsys["Agent ID"].astype(str).str.upper().isin({x.upper() for x in TSYS_HARD_REMOVE_AGENT_IDS})
-        removed_tsys = pd.concat([removed_tsys, kept_tsys.loc[mask_hard]], ignore_index=True)
-        kept_tsys = kept_tsys.loc[~mask_hard].copy()
+    status_closed = safe_lower(kept_tsys["Status"]).eq("closed")
+    mask_no_deposit = kept_tsys["Last Deposit Date"].isna()
+    mask_old_deposit = kept_tsys["Last Deposit Date"] <= six_months_before
+    mask_remove_2 = status_closed & (mask_no_deposit | mask_old_deposit)
 
-    # drop duplicates
-    if "Merchant ID" in kept_tsys.columns:
-        kept_tsys = kept_tsys.drop_duplicates(subset=["Merchant ID"], keep="first").copy()
+    removed_tsys = pd.concat([removed_tsys, kept_tsys.loc[mask_remove_2]], ignore_index=False)
+    kept_tsys = kept_tsys.loc[~mask_remove_2].copy()
 
-    # ------------------------------------------------------------
-    # C) Fiserv Synoptic cleaning
-    # ------------------------------------------------------------
-    fiserv = read_any(input_paths["synoptic_fiserv"])
-    # if it's CSV like notebook skiprows=1, user can upload already-clean CSV; keep as-is.
-    to_dt(fiserv, ["Open Date", "Close Date", "Last Batch Activity"])
-    if "Merchant #" in fiserv.columns:
-        fiserv = fiserv.drop_duplicates(subset=["Merchant #"], keep="first").copy()
+    statuses_to_remove = {"closed", "declined", "cancelled"}
+    mask_remove_3 = safe_lower(kept_tsys["Status"]).isin(statuses_to_remove)
+    removed_tsys = pd.concat([removed_tsys, kept_tsys.loc[mask_remove_3]], ignore_index=False)
+    kept_tsys = kept_tsys.loc[~mask_remove_3].copy()
 
-    mask_open_after = fiserv["Open Date"] > cutoff_date if "Open Date" in fiserv.columns else pd.Series(False, index=fiserv.index)
-    removed_fiserv = fiserv.loc[mask_open_after].copy()
-    Kept_fiserv = fiserv.loc[~mask_open_after].copy()
+    Agent_hard_remove = {"hubwallet", "stephany perez", "nigel westbury"}
+    mask_hard_remove = safe_lower(kept_tsys["Rep Name"]).isin(Agent_hard_remove)
+    removed_tsys = pd.concat([removed_tsys, kept_tsys.loc[mask_hard_remove]], ignore_index=False)
+    kept_tsys = kept_tsys.loc[~mask_hard_remove].copy()
 
-    # reopen: close date > cutoff
-    if "Merchant Status" in Kept_fiserv.columns and "Close Date" in Kept_fiserv.columns:
-        is_close = safe_lower_str(Kept_fiserv["Merchant Status"]).eq("close")
-        reopen = is_close & (Kept_fiserv["Close Date"] > cutoff_date)
-        Kept_fiserv.loc[reopen, "Merchant Status"] = "Open"
+    kept_tsys = kept_tsys.drop_duplicates(subset=["Merchant ID"], keep="first").copy()
 
-    # remove close + batch missing/old or close date missing/old
-    if "Merchant Status" in Kept_fiserv.columns:
-        is_close = safe_lower_str(Kept_fiserv["Merchant Status"]).eq("close")
-    else:
-        is_close = pd.Series(False, index=Kept_fiserv.index)
+    # ---------------------------
+    # Fiserv
+    # ---------------------------
+    Synoptic_Fiserv = read_csv_safe(input_paths["synoptic_fiserv"], skiprows=1)
+    Synoptic_Fiserv.columns = Synoptic_Fiserv.columns.astype(str).str.strip()
+    Synoptic_Fiserv = Synoptic_Fiserv.drop_duplicates(subset="Merchant #")
+    to_dt(Synoptic_Fiserv, ["Open Date", "Close Date", "Last Batch Activity"])
 
-    lba = Kept_fiserv["Last Batch Activity"] if "Last Batch Activity" in Kept_fiserv.columns else pd.Series(pd.NaT, index=Kept_fiserv.index)
-    cd = Kept_fiserv["Close Date"] if "Close Date" in Kept_fiserv.columns else pd.Series(pd.NaT, index=Kept_fiserv.index)
+    mask_remove = Synoptic_Fiserv["Open Date"] > selected_month_year
+    removed_fiserv = Synoptic_Fiserv.loc[mask_remove].copy()
+    Kept_fiserv = Synoptic_Fiserv.loc[~mask_remove].copy()
 
-    mask_remove_close = is_close & (lba.isna() | (lba <= six_months_before) | cd.isna() | (cd <= six_months_before))
-    removed_fiserv = pd.concat([removed_fiserv, Kept_fiserv.loc[mask_remove_close]], ignore_index=True)
-    Kept_fiserv = Kept_fiserv.loc[~mask_remove_close].copy()
+    mask_reopen = (
+        safe_lower(Kept_fiserv["Merchant Status"]).eq("close")
+        & (Kept_fiserv["Close Date"] > selected_month_year)
+    )
+    Kept_fiserv.loc[mask_reopen, "Merchant Status"] = "Open"
 
-    # hard remove agent ids
-    if "Agent ID" in Kept_fiserv.columns and FISERV_HARD_REMOVE_AGENT_IDS:
-        mask_hard = Kept_fiserv["Agent ID"].astype(str).str.upper().isin({x.upper() for x in FISERV_HARD_REMOVE_AGENT_IDS})
-        removed_fiserv = pd.concat([removed_fiserv, Kept_fiserv.loc[mask_hard]], ignore_index=True)
-        Kept_fiserv = Kept_fiserv.loc[~mask_hard].copy()
+    six_months_before_fiserv = (selected_month_year - pd.DateOffset(months=6)) + MonthEnd(0)
 
-    # ------------------------------------------------------------
-    # D) PASO logic
-    # ------------------------------------------------------------
-    paso1 = read_any(input_paths["paso_s1"])
-    paso2 = read_any(input_paths["paso_s2"])
-    PASO_SUM = pd.concat([paso1, paso2], ignore_index=True)
-    PASO_SUM.columns = PASO_SUM.columns.astype(str).str.strip()
-    if "ClosedDate" in PASO_SUM.columns:
-        PASO_SUM["ClosedDate"] = pd.to_datetime(PASO_SUM["ClosedDate"], errors="coerce")
+    status_close = safe_lower(Kept_fiserv["Merchant Status"]).eq("close")
+    mask_no_batch = Kept_fiserv["Last Batch Activity"].isna()
+    mask_old_batch = Kept_fiserv["Last Batch Activity"] <= six_months_before_fiserv
+    mask_remove_2 = status_close & (mask_no_batch | mask_old_batch)
+    removed_fiserv = pd.concat([removed_fiserv, Kept_fiserv.loc[mask_remove_2]], ignore_index=False)
+    Kept_fiserv = Kept_fiserv.loc[~mask_remove_2].copy()
 
-    # Keep: not closed OR closed within last 6 months window
-    if "ClosedDate" in PASO_SUM.columns:
-        mask_keep = PASO_SUM["ClosedDate"].isna() | (PASO_SUM["ClosedDate"] > six_months_before)
-    else:
-        mask_keep = pd.Series(True, index=PASO_SUM.index)
+    status_close = safe_lower(Kept_fiserv["Merchant Status"]).eq("close")
+    mask_no_close = Kept_fiserv["Close Date"].isna()
+    mask_old_close = Kept_fiserv["Close Date"] <= six_months_before_fiserv
+    mask_remove_3 = status_close & (mask_no_close | mask_old_close)
+    removed_fiserv = pd.concat([removed_fiserv, Kept_fiserv.loc[mask_remove_3]], ignore_index=False)
+    Kept_fiserv = Kept_fiserv.loc[~mask_remove_3].copy()
 
-    PASO_kept = PASO_SUM.loc[mask_keep].copy()
-    PASO_remove = PASO_SUM.loc[~mask_keep].copy()
+    Agent_to_keep = {"2030", "3030", "4030", "5030"}
+    sa = Kept_fiserv["Sales Agent"].fillna("").astype(str).str.strip()
+    is_numeric = sa.str.isnumeric()
+    mask_remove_numeric = is_numeric & (~sa.isin(Agent_to_keep))
+    removed_fiserv = pd.concat([removed_fiserv, Kept_fiserv.loc[mask_remove_numeric]], ignore_index=False)
+    Kept_fiserv = Kept_fiserv.loc[~mask_remove_numeric].copy()
 
-    # ------------------------------------------------------------
-    # E) Zoho report cleaning
-    # ------------------------------------------------------------
-    zoho = pd.read_excel(input_paths["zoho_report"], skiprows=6, engine="openpyxl")
-    zoho = zoho.copy()
-    zoho.columns = zoho.columns.astype(str).str.strip()
+    sa = Kept_fiserv["Sales Agent"].fillna("").astype(str).str.strip()
+    mask_hard_remove = sa.isin({"IS02"})
+    removed_fiserv = pd.concat([removed_fiserv, Kept_fiserv.loc[mask_hard_remove]], ignore_index=False)
+    Kept_fiserv = Kept_fiserv.loc[~mask_hard_remove].copy()
 
-    # dates
-    to_dt(zoho, ["Date Approved", "Date Closed"])
+    Kept_fiserv = Kept_fiserv.drop_duplicates(subset=["Merchant #"], keep="first").copy()
 
-    # Merchant as string
-    if "Merchant Number" in zoho.columns:
-        zoho["Merchant Number"] = zoho["Merchant Number"].astype("string").str.strip()
+    # ---------------------------
+    # PASO (S1 + S2 only) + Output
+    # ---------------------------
+    paso_S1 = read_csv_safe(input_paths["paso_s1"], skiprows=1)
+    paso_S2 = read_csv_safe(input_paths["paso_s2"], skiprows=0)
+    PASO = pd.concat([paso_S1, paso_S2], ignore_index=True)
 
-    # Sales Id rules
-    if "Sales Id" in zoho.columns:
-        sid = zoho["Sales Id"].astype("string").str.strip()
-        has_letters = sid.str.contains(r"[A-Za-z]", regex=True, na=False)
-        is_numeric = sid.str.fullmatch(r"\d+", na=False)
-        is_internal = sid.isin(list(INTERNAL_SALES_IDS))
-        keep_sales = has_letters | (is_numeric & is_internal)
-    else:
-        keep_sales = pd.Series(True, index=zoho.index)
+    paso_out = output_dir / "PASO_Output.csv"
+    export_ready(PASO, ["MerchantNumber"]).to_csv(paso_out, index=False)
 
-    zoho_keep = zoho.loc[keep_sales].copy()
-    zoho_remove = zoho.loc[~keep_sales].copy()
+    # Move back to kept_fiserv based on PASO merchants
+    paso_merchants = PASO["MerchantNumber"].dropna().astype(str).str.strip().unique()
+    mask_back_to_kept = removed_fiserv["Merchant #"].fillna("").astype(str).str.strip().isin(paso_merchants)
+    Kept_fiserv = pd.concat([Kept_fiserv, removed_fiserv.loc[mask_back_to_kept]], ignore_index=False)
+    removed_fiserv = removed_fiserv.loc[~mask_back_to_kept].copy()
 
-    # remove if Date Approved > cutoff
-    if "Date Approved" in zoho_keep.columns:
-        mask_da = zoho_keep["Date Approved"] > cutoff_date
-        zoho_remove = pd.concat([zoho_remove, zoho_keep.loc[mask_da]], ignore_index=True)
-        zoho_keep = zoho_keep.loc[~mask_da].copy()
+    # ---------------------------
+    # Zoho Cleaning
+    # ---------------------------
+    Zoho = read_xlsx_safe(
+        input_paths["zoho_report"],
+        skiprows=6,
+        dtype={"Merchant Number": "string", "Sales Id": "string"},
+    )
+    Zoho.columns = Zoho.columns.astype(str).str.strip()
+    to_dt(Zoho, ["Date Approved", "Date Closed"])
 
-    # reopen logic for closed but Date Closed > cutoff
-    if "Account Status" in zoho_keep.columns and "Date Closed" in zoho_keep.columns:
-        is_closed = safe_lower_str(zoho_keep["Account Status"]).eq("closed")
-        reopen = is_closed & (zoho_keep["Date Closed"] > cutoff_date)
-        zoho_keep.loc[reopen, "Account Status"] = "Approved"
+    internal_agents: list[str] = []
+    internal_set = {str(x).strip() for x in internal_agents}
 
-    # remove invalid statuses
-    if "Account Status" in zoho_keep.columns:
-        bad = safe_lower_str(zoho_keep["Account Status"]).isin(ZOHO_INVALID_STATUSES)
-        zoho_remove = pd.concat([zoho_remove, zoho_keep.loc[bad]], ignore_index=True)
-        zoho_keep = zoho_keep.loc[~bad].copy()
+    Zoho["Sales Id"] = Zoho["Sales Id"].fillna("").astype("string").str.strip()
+    Zoho["Merchant Number"] = Zoho["Merchant Number"].fillna("").astype("string").str.strip()
+    Zoho["Account Status"] = Zoho["Account Status"].fillna("").astype("string").str.strip()
 
-    # hard remove sales ids
-    if "Sales Id" in zoho_keep.columns and ZOHO_HARD_REMOVE_SALES_IDS:
-        badsid = zoho_keep["Sales Id"].astype(str).str.lower().isin({x.lower() for x in ZOHO_HARD_REMOVE_SALES_IDS})
-        zoho_remove = pd.concat([zoho_remove, zoho_keep.loc[badsid]], ignore_index=True)
-        zoho_keep = zoho_keep.loc[~badsid].copy()
+    Zoho_kept = Zoho.copy()
+    Zoho_remove = Zoho.iloc[0:0].copy()
 
-    # ------------------------------------------------------------
-    # F) Zoho ∩ (TSYS/Fiserv)
-    # ------------------------------------------------------------
-    zoho_keep = zoho_keep.copy()
-    zoho_keep["Merchant_clean"] = clean_id_series(zoho_keep["Merchant Number"]) if "Merchant Number" in zoho_keep.columns else pd.NA
+    def move_rows(mask: pd.Series) -> None:
+        nonlocal Zoho_kept, Zoho_remove
+        if int(mask.sum()) > 0:
+            Zoho_remove = pd.concat([Zoho_remove, Zoho_kept[mask]], ignore_index=False)
+            Zoho_kept = Zoho_kept[~mask].copy()
 
-    tsys_ids = clean_id_series(kept_tsys["Merchant ID"]) if "Merchant ID" in kept_tsys.columns else pd.Series([], dtype="string")
-    fiserv_ids = clean_id_series(Kept_fiserv["Merchant #"]) if "Merchant #" in Kept_fiserv.columns else pd.Series([], dtype="string")
+    mask_numeric = Zoho_kept["Sales Id"].str.fullmatch(r"\d+")
+    mask_has_letter = Zoho_kept["Sales Id"].str.contains(r"[A-Za-z]", regex=True)
+    mask_numeric_and_internal = mask_numeric & Zoho_kept["Sales Id"].isin(internal_set)
+    mask_keep_salesid = mask_has_letter | mask_numeric_and_internal
+    move_rows(~mask_keep_salesid)
 
-    valid = set(tsys_ids.dropna().astype(str).tolist()) | set(fiserv_ids.dropna().astype(str).tolist())
-    mask_in = zoho_keep["Merchant_clean"].astype(str).isin(valid)
-    zoho_final_kept = zoho_keep.loc[mask_in].copy()
-    zoho_final_remove = pd.concat([zoho_remove, zoho_keep.loc[~mask_in]], ignore_index=True)
+    move_rows(Zoho_kept["Date Approved"] > selected_month_year)
 
-    # remove agent ids list IS20..IS24 etc
-    if "Sales Id" in zoho_final_kept.columns and ZOHO_REMOVE_AGENT_IDS_FINAL:
-        rm = zoho_final_kept["Sales Id"].astype(str).str.upper().isin({x.upper() for x in ZOHO_REMOVE_AGENT_IDS_FINAL})
-        zoho_final_remove = pd.concat([zoho_final_remove, zoho_final_kept.loc[rm]], ignore_index=True)
-        zoho_final_kept = zoho_final_kept.loc[~rm].copy()
+    mask_change_to_open = (Zoho_kept["Account Status"].str.lower() == "closed") & (Zoho_kept["Date Closed"] > selected_month_year)
+    Zoho_kept.loc[mask_change_to_open, "Account Status"] = "Approved"
 
-    # ------------------------------------------------------------
-    # G) Monthly Minimum & Annual PCI
-    # ------------------------------------------------------------
+    statuses_to_remove = ["closed", "declined", "n/a", ""]
+    move_rows(Zoho_kept["Account Status"].str.lower().isin(statuses_to_remove))
+
+    sid = Zoho_kept["Sales Id"].astype("string").str.strip()
+    mask_numeric_sid = sid.str.fullmatch(r"\d+")
+    move_rows(mask_numeric_sid & (~sid.isin(internal_set)))
+
+    sid2 = Zoho_kept["Sales Id"].astype("string").str.strip().str.lower()
+    move_rows(sid2.isin({"is20"}))
+
+    # ---------------------------
+    # Zoho ∩ (TSYS/Fiserv)
+    # ---------------------------
+    zoho = Zoho_kept.copy()
+    tsys = kept_tsys.copy()
+    fiserv = Kept_fiserv.copy()
+
+    zoho.columns = zoho.columns.str.strip()
+    tsys.columns = tsys.columns.str.strip()
+    fiserv.columns = fiserv.columns.str.strip()
+
+    zoho_ids_clean = clean_id_numeric_digits_only(zoho["Merchant Number"])
+    tsys_ids_clean = clean_id_numeric_digits_only(tsys["Merchant ID"])
+    fiserv_ids_clean = clean_id_numeric_digits_only(fiserv["Merchant #"])
+
+    valid_merchants = pd.Index(tsys_ids_clean.dropna().unique()).union(pd.Index(fiserv_ids_clean.dropna().unique()))
+    mask_keep = zoho_ids_clean.isin(valid_merchants)
+
+    agents_to_remove = ["IS20", "IS21", "IS22", "IS23", "IS24"]
+    zoho_final_kept = zoho.loc[mask_keep].copy()
+    zoho_final_remove = zoho.loc[~mask_keep].copy()
+    zoho_final_kept = zoho_final_kept[~zoho_final_kept["Sales Id"].isin(agents_to_remove)].copy()
+
+    # ---------------------------
+    # Monthly Min + Annual PCI
+    # ---------------------------
     zoho_final_kept = zoho_final_kept.copy()
     zoho_final_kept["Recurring Fee Code"] = 2
     zoho_final_kept["Step 1"] = ""
-
-    ren = {
+    zoho_final_kept = zoho_final_kept.rename(columns={
         "Annual PCI Fee Month to Charge": "Recurring Fee Month",
         "Monthly Minimum MPA": "Monthly Minimum",
-    }
-    zoho_final_kept = zoho_final_kept.rename(columns={k: v for k, v in ren.items() if k in zoho_final_kept.columns})
+    })
 
-    # PCI Count
-    if "Recurring Fee Month" in zoho_final_kept.columns:
-        zoho_final_kept["PCI Count"] = (
-            zoho_final_kept["Recurring Fee Month"].astype(str).str.strip()
-            == str(selected_month).strip()
-        ).astype(int)
-    else:
-        zoho_final_kept["PCI Count"] = 0
+    zoho_final_kept["PCI Count"] = (
+        zoho_final_kept["Recurring Fee Month"].astype(str).str.strip()
+        == str(selected_month).strip()
+    ).astype(int)
 
-    # Split by Processor
-    if "Processor" in zoho_final_kept.columns:
-        Zoho_keep_Fiserv = zoho_final_kept.loc[safe_lower_str(zoho_final_kept["Processor"]).str.contains("fiserv", na=False)].copy()
-        Zoho_keep_TSYS = zoho_final_kept.loc[safe_lower_str(zoho_final_kept["Processor"]).str.contains("tsys", na=False)].copy()
-    else:
-        Zoho_keep_Fiserv = zoho_final_kept.copy()
-        Zoho_keep_TSYS = zoho_final_kept.copy()
+    final_cols = [
+        "Processor", "Outside Agents", "Sales Id", "Merchant Number", "Account Name",
+        "Account Status", "Date Approved", "Date Closed", "Recurring Fee Code",
+        "Recurring Fee Month", "PCI Count", "PCI Amnt", "Monthly Minimum", "Step 1",
+    ]
+    zoho_final_kept = zoho_final_kept.loc[:, final_cols].copy()
 
-    # MEX cleaning
-    MEX = read_any(input_paths["mex"])
-    kept_mex, removed_mex = mex_clean(MEX, MEX_EXCLUDE_SALES_REP_LIST_STEP1)
+    proc = zoho_final_kept["Processor"].fillna("").astype(str).str.strip().str.lower()
+    Zoho_keep_Fiserv = zoho_final_kept.loc[proc.eq("fiserv")].copy()
+    Zoho_keep_TSYS = zoho_final_kept.loc[proc.eq("tsys")].copy()
 
-    # Populate Step1 for TSYS using MEX revenue
-    if "merchant_id" in kept_mex.columns:
-        for c in MEX_STEP1_REV_COLS:
-            if c in kept_mex.columns:
-                kept_mex[c] = pd.to_numeric(kept_mex[c], errors="coerce").fillna(0)
-            else:
-                kept_mex[c] = 0
+    # MEX pass #1 (for workbook)
+    MEX = read_xlsx_safe(input_paths["mex_09"])
+    MEX.columns = MEX.columns.astype(str).str.strip()
+    MEX = MEX.copy()
+    MEX["sales_rep_number"] = MEX["sales_rep_number"].astype(str).str.strip()
 
-        kept_mex["_step1_row"] = kept_mex[MEX_STEP1_REV_COLS].sum(axis=1)
-        step1_map = kept_mex.groupby("merchant_id")["_step1_row"].sum()
+    mask_remove_status = safe_lower(MEX["merchant_status"]).eq("c")
+    removed_mex = MEX.loc[mask_remove_status].copy()
+    kept_mex = MEX.loc[~mask_remove_status].copy()
 
-        if "Merchant Number" in Zoho_keep_TSYS.columns:
-            key = clean_id_series(Zoho_keep_TSYS["Merchant Number"])
-            Zoho_keep_TSYS["Step 1"] = key.map(step1_map).fillna(0)
-        kept_mex = kept_mex.drop(columns=["_step1_row"], errors="ignore")
+    cols_to_check = ["total_settle_tickets", "net_settle_volume", "merchant_total_revenue", "STW_total_residual"]
+    removed_mex[cols_to_check] = removed_mex[cols_to_check].apply(pd.to_numeric, errors="coerce")
 
-    # Export standalone MEX output (step1 output)
-    MEX2 = read_any(input_paths["mex"])
-    kept_mex_77, _ = mex_clean(MEX2, MEX_EXCLUDE_SALES_REP_LIST_OUTPUT)
+    mask_back_to_kept = (
+        safe_lower(removed_mex["merchant_status"]).eq("c")
+        & (pd.to_datetime(removed_mex["last_deposit_date"], errors="coerce") < six_months_before)
+        & (removed_mex[cols_to_check].fillna(0).ne(0).any(axis=1))
+    )
 
-    # ------------------------------------------------------------
-    # H) Valor + Wireless
-    # ------------------------------------------------------------
-    Valor = pd.read_excel(input_paths["valor"], engine="openpyxl")
-    Valor = Valor.copy()
+    kept_mex = pd.concat([kept_mex, removed_mex.loc[mask_back_to_kept].copy()], ignore_index=True)
+    removed_mex = removed_mex.loc[~mask_back_to_kept].copy()
+
+    sales_rep_numbers = ["HUBW-0000000006", "HUBW-0000000124", "HUBW-0000000024", "HUBW-0000000024"]
+    mask_remove_rep = kept_mex["sales_rep_number"].isin(sales_rep_numbers)
+    kept_mex = kept_mex.loc[~mask_remove_rep].copy()
+
+    # VLOOKUP Step1 into Zoho_keep_TSYS
+    mex_cols = [
+        "visa_base_rate_discount_rev",
+        "mc_base_rate_discount_rev",
+        "disc_base_rate_discount_rev",
+        "amex_base_rate_discount_rev",
+    ]
+    kept_mex = kept_mex.copy()
+    kept_mex[mex_cols] = kept_mex[mex_cols].apply(pd.to_numeric, errors="coerce").fillna(0)
+    kept_mex["merchant_id_clean"] = kept_mex["merchant_id"].astype(str).str.strip()
+    kept_mex["mex_step1"] = kept_mex[mex_cols].sum(axis=1)
+    mex_step1_lookup = kept_mex.groupby("merchant_id_clean")["mex_step1"].sum()
+
+    Zoho_keep_TSYS = Zoho_keep_TSYS.copy()
+    Zoho_keep_TSYS["Merchant_clean"] = Zoho_keep_TSYS["Merchant Number"].astype(str).str.strip()
+    Zoho_keep_TSYS["Step 1"] = Zoho_keep_TSYS["Merchant_clean"].map(mex_step1_lookup).fillna(0)
+    Zoho_keep_TSYS = Zoho_keep_TSYS.drop(columns=["Merchant_clean"], errors="ignore")
+    Zoho_keep_TSYS = Zoho_keep_TSYS[final_cols].copy()
+
+    # EXPORT workbook with formatting fixes
+    monthly_min_out = output_dir / "Monthyly min and anual PCI without Step1 Output.xlsx"
+
+    exp_fiserv = export_ready(Zoho_keep_Fiserv, ["Merchant Number", "Sales Id"])
+    exp_tsys = export_ready(Zoho_keep_TSYS, ["Merchant Number", "Sales Id"])
+    exp_mex = export_ready(kept_mex, ["merchant_id", "sales_rep_number"])
+
+    with pd.ExcelWriter(monthly_min_out, engine="openpyxl") as writer:
+        exp_fiserv.to_excel(writer, sheet_name="Fiserv", index=False)
+        pd.DataFrame().to_excel(writer, sheet_name="Step1", index=False)
+        exp_tsys.to_excel(writer, sheet_name="TSYS", index=False)
+        exp_mex.to_excel(writer, sheet_name="MEX", index=False)
+
+    # MEX pass #2 (MEX_Output.csv)
+    MEX2 = read_xlsx_safe(input_paths["mex_09"])
+    MEX2.columns = MEX2.columns.astype(str).str.strip()
+    MEX2 = MEX2.copy()
+    MEX2["sales_rep_number"] = MEX2["sales_rep_number"].astype(str).str.strip()
+
+    mask_remove_status2 = safe_lower(MEX2["merchant_status"]).eq("c")
+    removed_mex2 = MEX2.loc[mask_remove_status2].copy()
+    kept_mex_1 = MEX2.loc[~mask_remove_status2].copy()
+
+    removed_mex2[cols_to_check] = removed_mex2[cols_to_check].apply(pd.to_numeric, errors="coerce")
+
+    mask_back_to_kept2 = (
+        safe_lower(removed_mex2["merchant_status"]).eq("c")
+        & (pd.to_datetime(removed_mex2["last_deposit_date"], errors="coerce") < six_months_before)
+        & (removed_mex2[cols_to_check].fillna(0).ne(0).any(axis=1))
+    )
+
+    kept_mex_1 = pd.concat([kept_mex_1, removed_mex2.loc[mask_back_to_kept2].copy()], ignore_index=True)
+
+    sales_rep_numbers2 = ["HUBW-0000000006", "HUBW-0000000124"]
+    kept_mex_1 = kept_mex_1.loc[~kept_mex_1["sales_rep_number"].isin(sales_rep_numbers2)].copy()
+
+    mex_out = output_dir / "MEX_Output.csv"
+    export_ready(kept_mex_1, ["merchant_id", "sales_rep_number"]).to_csv(mex_out, index=False)
+
+    # ---------------------------
+    # Valor + Wireless
+    # ---------------------------
+    Valor = read_xlsx_safe(input_paths["valor_step1"])
     Valor.columns = Valor.columns.astype(str).str.strip()
 
-    # MID1_clean
-    if "MID1" in Valor.columns:
-        Valor["MID1_clean"] = clean_id_series(Valor["MID1"])
-    else:
-        Valor["MID1_clean"] = pd.NA
+    WCV = read_xlsx_safe(input_paths["wireless_report"], skiprows=6)
+    WCV.columns = WCV.columns.astype(str).str.strip()
+    WCV = WCV.copy()
+    WCV.rename(columns={WCV.columns[0]: "Mer + wir"}, inplace=True)
+    WCV.rename(columns={WCV.columns[5]: "Merchant Number"}, inplace=True)
 
-    WCV = pd.read_excel(input_paths["wireless_report"], skiprows=6, engine="openpyxl")
-    result = parse_wireless_report(WCV)
+    colA = "Mer + wir"
+    col_map = {str(c).strip(): c for c in WCV.columns}
+    colF = col_map["Merchant Number"]
 
-    # Add AJ column "Wireless count" using lookup on Valor column L (index 11)
-    if Valor.shape[1] > 11:
-        L_col_name = Valor.columns[11]
-        Valor["_L_clean"] = digits_only(Valor[L_col_name])
-        wireless_lookup = (
-            result[["Merchant Number", "Wireless Count"]]
-            .dropna(subset=["Merchant Number"])
-            .drop_duplicates(subset=["Merchant Number"], keep="first")
-            .set_index("Merchant Number")["Wireless Count"]
-        )
-        Valor["Wireless count"] = Valor["_L_clean"].map(wireless_lookup)
-        Valor.drop(columns=["_L_clean"], inplace=True, errors="ignore")
+    A = WCV[colA].astype("string")
+    mid_A = A.str.extract(r"(\d+)")[0]
+    cnt_A = A.str.extract(r"\(\s*([^)]+)\s*\)")[0]
+    lookup = pd.Series(cnt_A.values, index=mid_A).dropna()
+    lookup = lookup[~lookup.index.duplicated(keep="first")]
 
-        # insert into AJ (index 35) if possible
-        aj_pos = 35
-        if "Wireless count" in Valor.columns:
-            col = Valor.pop("Wireless count")
-            if aj_pos <= len(Valor.columns):
-                Valor.insert(aj_pos, "Wireless count", col)
-            else:
-                Valor["Wireless count"] = col
+    mid_F = WCV[colF].astype("string").str.extract(r"(\d+)")[0]
+    wireless_count = mid_F.map(lookup)
 
-    # ------------------------------------------------------------
-    # OUTPUTS — Level 1 requested
-    # ------------------------------------------------------------
-    mex_csv = output_dir / "kept_mex_77.csv"
-    kept_mex_77.to_csv(mex_csv, index=False)
+    result = (
+        pd.DataFrame({
+            "Merchant Number": mid_F,
+            "Account Name": WCV[col_map.get("Account Name", "Account Name")].astype("string"),
+            "Wireless Count": wireless_count.astype("string"),
+        })
+        .dropna(subset=["Merchant Number"])
+        .drop_duplicates(subset=["Merchant Number"], keep="first")
+        .reset_index(drop=True)
+    )
 
-    paso_csv = output_dir / "PASO.csv"
-    PASO_kept.to_csv(paso_csv, index=False)
+    wireless_lookup = (
+        result[["Merchant Number", "Wireless Count"]]
+        .dropna(subset=["Merchant Number"])
+        .drop_duplicates(subset=["Merchant Number"], keep="first")
+        .set_index("Merchant Number")["Wireless Count"]
+    )
 
-    monthly_min_no_step1_xlsx = output_dir / "Monthyly min and anual PCI without Step1.xlsx"
-    with pd.ExcelWriter(monthly_min_no_step1_xlsx, engine="openpyxl") as writer:
-        Zoho_keep_Fiserv.to_excel(writer, sheet_name="Fiserv", index=False)
-        pd.DataFrame().to_excel(writer, sheet_name="Step1", index=False)
-        Zoho_keep_TSYS.to_excel(writer, sheet_name="TSYS", index=False)
-        kept_mex.to_excel(writer, sheet_name="MEX", index=False)
+    # Column L index 11
+    L_col_name = Valor.columns[11]
+    Valor[L_col_name] = Valor[L_col_name].astype("string").fillna("").str.strip()
+    Valor["_L_clean"] = Valor[L_col_name].astype("string").str.extract(r"(\d+)")[0]
 
-    valor_level1_xlsx = output_dir / "Valor_1ST_level_Output.xlsx"
-    with pd.ExcelWriter(valor_level1_xlsx, engine="openpyxl") as writer:
-        Valor.drop(columns=["MID1_clean"], errors="ignore").to_excel(writer, sheet_name="ISO Report", index=False)
-        result.to_excel(writer, sheet_name="Wireless Count", index=False)
+    # Fill blanks with '' instead of NaN
+    Valor["Wireless count"] = Valor["_L_clean"].map(wireless_lookup).fillna("")
+    Valor[" "] = ""
 
-    return {
-        "mex_csv": mex_csv,
-        "paso_csv": paso_csv,
-        "monthly_min_no_step1_xlsx": monthly_min_no_step1_xlsx,
-        "valor_level1_xlsx": valor_level1_xlsx,
+    aj_pos = 35
+    col = Valor.pop("Wireless count")
+    Valor.insert(min(aj_pos, len(Valor.columns)), "Wireless count", col)
+    Valor.drop(columns=["_L_clean"], inplace=True, errors="ignore")
+
+    valor_out = output_dir / "Valor_1ST_level_Output.xlsx"
+    exp_valor = export_ready(Valor, ["MID1", "MID2"])
+    exp_result = export_ready(result, ["Merchant Number"])
+
+    with pd.ExcelWriter(valor_out, engine="openpyxl") as writer:
+        exp_valor.to_excel(writer, sheet_name="ISO Report", index=False)
+        exp_result.to_excel(writer, sheet_name="Wireless Count", index=False)
+
+    outputs = {
+        "PASO_Output.csv": paso_out,
+        "MEX_Output.csv": mex_out,
+        "Monthyly min and anual PCI without Step1 Output.xlsx": monthly_min_out,
+        "Valor_1ST_level_Output.xlsx": valor_out,
     }
 
+    # NOTE: Keep state in original dtypes (NOT export-ready) so Step 2 logic stays accurate.
+    state = {
+        "kept_mex": kept_mex,
+        "Zoho_keep_Fiserv": Zoho_keep_Fiserv,
+        "Zoho_keep_TSYS": Zoho_keep_TSYS,
+        "PASO_kept": PASO,  # using PASO as kept per current scope
+        "zoho_raw": Zoho,
+        "zoho_final_kept": zoho_final_kept,
+    }
 
-# ============================================================
-# LEVEL 2
-# ============================================================
+    return outputs, state
 
+
+# ---------------------------
+# STEP 2
+# ---------------------------
 def run_step2(
     input_paths: Dict[str, Path],
+    step1_state: Dict[str, Any],
     output_dir: Path
 ) -> Dict[str, Path]:
+    """
+    Step 2 outputs:
+      - Monthly Min and annual PCI with Step1.xlsx
+      - Valor_Final.xlsx
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    mm_path = input_paths["monthly_min_step1"]
-    val_path = input_paths["valor_step1"]
+    Zoho_keep_Fiserv = step1_state["Zoho_keep_Fiserv"].copy()
+    Zoho_keep_TSYS = step1_state["Zoho_keep_TSYS"].copy()
+    kept_mex = step1_state["kept_mex"].copy()
+    PASO_kept = step1_state["PASO_kept"].copy()
+    zoho = step1_state["zoho_raw"].copy()
+    zoho_final_kept = step1_state["zoho_final_kept"].copy()
 
-    # ------------------------------------------------------------
-    # I) Monthly min with Step1 (ACA mapping)
-    # ------------------------------------------------------------
-    xls = pd.ExcelFile(mm_path, engine="openpyxl")
-    sheet_to_use = "Step1" if "Step1" in xls.sheet_names else xls.sheet_names[0]
-    step1_df = pd.read_excel(mm_path, sheet_name=sheet_to_use, engine="openpyxl")
+    # ---------------------------
+    # Monthly min with Step1 mapping
+    # ---------------------------
+    input_file = input_paths["monthly_min_with_step1_source"]
+    xls = pd.ExcelFile(input_file, engine="openpyxl")
+    sheet_to_use = (
+        xls.sheet_names[0]
+        if len(xls.sheet_names) == 1
+        else ("Step1" if "Step1" in xls.sheet_names else xls.sheet_names[0])
+    )
 
-    # read existing tabs from the Step1 workbook if present
-    Zoho_keep_Fiserv = pd.read_excel(mm_path, sheet_name="Fiserv", engine="openpyxl") if "Fiserv" in xls.sheet_names else pd.DataFrame()
-    Zoho_keep_TSYS = pd.read_excel(mm_path, sheet_name="TSYS", engine="openpyxl") if "TSYS" in xls.sheet_names else pd.DataFrame()
-    kept_mex = pd.read_excel(mm_path, sheet_name="MEX", engine="openpyxl") if "MEX" in xls.sheet_names else pd.DataFrame()
-
-    # build lookup MerchantNumber -> ACA Income Amount
+    step1_df = pd.read_excel(input_file, sheet_name=sheet_to_use, header=3, engine="openpyxl")
     step1_df.columns = step1_df.columns.astype(str).str.strip()
-    if {"MerchantNumber", "ACA Income Amount"}.issubset(step1_df.columns) and "Merchant Number" in Zoho_keep_Fiserv.columns:
-        lookup = (
-            step1_df[["MerchantNumber", "ACA Income Amount"]]
-            .dropna(subset=["MerchantNumber"])
-            .drop_duplicates(subset=["MerchantNumber"], keep="first")
-            .set_index(step1_df["MerchantNumber"].astype("string").str.strip())["ACA Income Amount"]
-        )
 
-        Zoho_keep_Fiserv.columns = Zoho_keep_Fiserv.columns.astype(str).str.strip()
-        Zoho_keep_Fiserv["Merchant Number"] = Zoho_keep_Fiserv["Merchant Number"].astype("string").str.strip()
-        Zoho_keep_Fiserv["Step 1"] = Zoho_keep_Fiserv["Merchant Number"].map(lookup).fillna(0)
+    Zoho_keep_Fiserv.columns = Zoho_keep_Fiserv.columns.astype(str).str.strip()
 
-    # Output workbook Mu.xlsx
-    mu_xlsx = output_dir / "Mu.xlsx"
-    with pd.ExcelWriter(mu_xlsx, engine="openpyxl") as writer:
-        Zoho_keep_Fiserv.to_excel(writer, sheet_name="Fiserv", index=False)
-        step1_df.to_excel(writer, sheet_name="Step1", index=False)
-        Zoho_keep_TSYS.to_excel(writer, sheet_name="TSYS", index=False)
-        kept_mex.to_excel(writer, sheet_name="MEX", index=False)
+    LOOKUP_COL = "MerchantNumber"
+    RETURN_COL = "ACA Income Amount"
+    ZOHO_MERCH_COL = "Merchant Number"
 
-    # ------------------------------------------------------------
-    # J) Valor Final (4 tabs)
-    # ------------------------------------------------------------
-    vxls = pd.ExcelFile(val_path, engine="openpyxl")
+    Zoho_keep_Fiserv[ZOHO_MERCH_COL] = Zoho_keep_Fiserv[ZOHO_MERCH_COL].astype("string").str.strip()
+    step1_df[LOOKUP_COL] = step1_df[LOOKUP_COL].astype("string").str.strip()
 
-    # valor_residuals: use "Valor" sheet if exists else first sheet
-    if "Valor" in vxls.sheet_names:
-        valor_residuals = pd.read_excel(val_path, sheet_name="Valor", engine="openpyxl")
+    aca_lookup = (
+        step1_df[[LOOKUP_COL, RETURN_COL]]
+        .dropna(subset=[LOOKUP_COL])
+        .drop_duplicates(subset=[LOOKUP_COL], keep="first")
+        .set_index(LOOKUP_COL)[RETURN_COL]
+    )
+
+    Zoho_keep_Fiserv["Step1"] = Zoho_keep_Fiserv[ZOHO_MERCH_COL].map(aca_lookup).fillna(0)
+    Zoho_keep_Fiserv["Step1"] = Zoho_keep_Fiserv["Step1"].fillna(0)
+
+    monthly_step2_out = output_dir / "Monthly Min and annual PCI with Step1.xlsx"
+
+    exp_fiserv = export_ready(Zoho_keep_Fiserv, ["Merchant Number", "Sales Id"])
+    exp_tsys = export_ready(Zoho_keep_TSYS, ["Merchant Number", "Sales Id"])
+    exp_mex = export_ready(kept_mex, ["merchant_id", "sales_rep_number"])
+    exp_step1 = export_ready(step1_df, ["MerchantNumber"])
+
+    with pd.ExcelWriter(monthly_step2_out, engine="openpyxl") as writer:
+        exp_fiserv.to_excel(writer, sheet_name="Fiserv", index=False)
+        exp_step1.to_excel(writer, sheet_name="Step1", index=False)
+        exp_tsys.to_excel(writer, sheet_name="TSYS", index=False)
+        exp_mex.to_excel(writer, sheet_name="MEX", index=False)
+
+    # ---------------------------
+    # Valor_Final.xlsx (4 tabs)
+    # ---------------------------
+    PASO_kept.columns = PASO_kept.columns.astype(str).str.strip()
+    allowed_level2 = ["USER DEFINED CHARGE COST FIRST AMOUNT", "USER DEFINED CHARGE COST THIRD AMOUNT"]
+
+    if "Level2" in PASO_kept.columns:
+        PASO_kept["Level2"] = PASO_kept["Level2"].astype("string").str.strip()
+        valor_fiserv_paso_kept = PASO_kept[PASO_kept["Level2"].isin(allowed_level2)].copy()
     else:
-        valor_residuals = pd.read_excel(val_path, sheet_name=vxls.sheet_names[0], engine="openpyxl")
+        valor_fiserv_paso_kept = PASO_kept.iloc[0:0].copy()
 
-    # fiserv tab: use sheet if present else empty
-    valor_fiserv_paso_kept = pd.read_excel(val_path, sheet_name="Fiserv", engine="openpyxl") if "Fiserv" in vxls.sheet_names else pd.DataFrame()
+    # Add TSYS Monthly Service to zoho_final_kept from raw zoho
+    zoho = zoho.copy()
+    zoho_final_kept = zoho_final_kept.copy()
+    zoho.columns = zoho.columns.astype(str).str.strip()
+    zoho_final_kept.columns = zoho_final_kept.columns.astype(str).str.strip()
 
-    # asf tab: use sheet if present else empty
-    ASF = pd.read_excel(val_path, sheet_name="ASF", engine="openpyxl") if "ASF" in vxls.sheet_names else pd.DataFrame()
+    zoho["_mid_clean"] = clean_mid(zoho["Merchant Number"])
+    zoho_final_kept["_mid_clean"] = clean_mid(zoho_final_kept["Merchant Number"])
 
-    valor_final_xlsx = output_dir / "Valor_Final.xlsx"
-    with pd.ExcelWriter(valor_final_xlsx, engine="openpyxl") as writer:
-        valor_residuals.to_excel(writer, sheet_name="Valor", index=False)
-        valor_fiserv_paso_kept.to_excel(writer, sheet_name="Fiserv", index=False)
-        kept_mex.to_excel(writer, sheet_name="TSYS", index=False)
-        ASF.drop(columns=["MID1_clean"], errors="ignore").astype(str).to_excel(writer, sheet_name="ASF", index=False)
+    tsys_lookup = (
+        zoho[["_mid_clean", "TSYS Monthly Service"]]
+        .dropna(subset=["_mid_clean"])
+        .drop_duplicates(subset=["_mid_clean"], keep="first")
+        .set_index("_mid_clean")["TSYS Monthly Service"]
+    )
+    zoho_final_kept["TSYS Monthly Service"] = zoho_final_kept["_mid_clean"].map(tsys_lookup)
+
+    zoho.drop(columns=["_mid_clean"], inplace=True, errors="ignore")
+    zoho_final_kept.drop(columns=["_mid_clean"], inplace=True, errors="ignore")
+
+    ASF = (
+        zoho_final_kept[["Merchant Number", "Account Name", "TSYS Monthly Service"]]
+        .copy()
+        .drop_duplicates(subset=["Merchant Number"], keep="first")
+        .reset_index(drop=True)
+    )
+
+    valor_residuals = pd.read_excel(input_paths["valor_residuals"], skiprows=3, engine="openpyxl")
+    valor_residuals.columns = valor_residuals.columns.astype(str).str.strip()
+    ASF.columns = ASF.columns.astype(str).str.strip()
+
+    def clean_mid_simple(s: pd.Series) -> pd.Series:
+        s = s.astype("string").str.strip()
+        s = s.str.replace(r"\.0+$", "", regex=True)
+        s = s.str.replace(r"\s+", "", regex=True)
+        return s
+
+    valor_residuals["_mid_clean"] = clean_mid_simple(valor_residuals.iloc[:, 0])
+    ASF["_mid_clean"] = clean_mid_simple(ASF["Merchant Number"])
+
+    lookup_fee = (
+        ASF[["_mid_clean", "TSYS Monthly Service"]]
+        .dropna(subset=["_mid_clean"])
+        .drop_duplicates(subset=["_mid_clean"], keep="first")
+        .set_index("_mid_clean")["TSYS Monthly Service"]
+    )
+
+    # FIX: blanks should stay blank (not 0 / 0.0)
+    valor_residuals["TSYS Monthly Service Fee"] = valor_residuals["_mid_clean"].map(lookup_fee).fillna("")
+
+    valor_residuals.drop(columns=["_mid_clean"], inplace=True, errors="ignore")
+    ASF.drop(columns=["_mid_clean"], inplace=True, errors="ignore")
+
+    valor_final_out = output_dir / "Valor_Final.xlsx"
+
+    exp_valor_res = export_ready(valor_residuals, [valor_residuals.columns[0]])
+    exp_fiserv_tab = export_ready(valor_fiserv_paso_kept, ["MerchantNumber"])
+    exp_mex_tab = export_ready(kept_mex, ["merchant_id"])
+    exp_asf = export_ready(ASF, ["Merchant Number"])
+
+    with pd.ExcelWriter(valor_final_out, engine="openpyxl") as writer:
+        exp_valor_res.to_excel(writer, sheet_name="Valor", index=False)
+        exp_fiserv_tab.to_excel(writer, sheet_name="Fiserv", index=False)
+        exp_mex_tab.to_excel(writer, sheet_name="TSYS", index=False)
+        exp_asf.to_excel(writer, sheet_name="ASF", index=False)
 
     return {
-        "mu_xlsx": mu_xlsx,
-        "valor_final_xlsx": valor_final_xlsx,
+        "Monthly Min and annual PCI with Step1.xlsx": monthly_step2_out,
+        "Valor_Final.xlsx": valor_final_out,
     }
