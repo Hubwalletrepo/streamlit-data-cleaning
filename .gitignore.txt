@@ -1,23 +1,30 @@
-# Python cache
+# Python
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
 
-# Virtual environment
+# Virtual Environments
 venv/
+.venv/
+env/
 .env/
 
-# Streamlit cache
-.streamlit/
+# Streamlit
+.streamlit/secrets.toml
 
-# Uploaded / generated files
+# Runtime / Generated Files
+runs/
+outputs/
+inputs/
 *.xlsx
-*.csv
 *.xls
+*.csv
 *.zip
-
-# OS files
-.DS_Store
-Thumbs.db
 
 # Logs
 *.log
+
+# OS Files
+.DS_Store
+Thumbs.db
