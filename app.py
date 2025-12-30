@@ -1,189 +1,236 @@
-import calendar
-import tempfile
-from datetime import date
+import time
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
-from pipelines import run_step1, run_step2
+from pipelines import run_step1, run_step2, MONTH_LIST
 
-st.set_page_config(page_title="Data Cleaning UI", layout="wide")
-
-MONTHS = [
-    "January", "February", "March", "April", "May", "June",
-    "July", "August", "September", "October", "November", "December"
-]
+st.set_page_config(page_title="HW Residuals", layout="wide")
 
 
-def end_of_month(year: int, month_num: int) -> pd.Timestamp:
-    last_day = calendar.monthrange(year, month_num)[1]
-    return pd.Timestamp(date(year, month_num, last_day))
+# ---------------------------
+# Persistent run folders (Windows-safe)
+# ---------------------------
+BASE_RUNS_DIR = Path("runs")
+BASE_RUNS_DIR.mkdir(exist_ok=True)
 
 
-def _save_upload(uploaded_file, folder: Path) -> Path:
-    out_path = folder / uploaded_file.name
-    with open(out_path, "wb") as f:
+def new_run_dir() -> Path:
+    run_id = time.strftime("%Y%m%d_%H%M%S")
+    d = BASE_RUNS_DIR / run_id
+    (d / "inputs").mkdir(parents=True, exist_ok=True)
+    (d / "outputs").mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def save_upload(uploaded_file, folder: Path) -> Path:
+    p = folder / uploaded_file.name
+    with open(p, "wb") as f:
         f.write(uploaded_file.getbuffer())
-    return out_path
+    return p
 
 
-def _download_button_from_path(label: str, path: Path, mime: str):
-    data = path.read_bytes()
+def download_button(label: str, path: Path, mime: str):
     st.download_button(
         label=label,
-        data=data,
+        data=path.read_bytes(),
         file_name=path.name,
         mime=mime,
-        use_container_width=True
+        use_container_width=True,
     )
 
 
-st.title("Data Cleaning Runner")
+# ---------------------------
+# NEW: persistent download renderers
+# ---------------------------
+def render_step1_downloads():
+    if "step1_outputs" not in st.session_state:
+        return
 
-tab1, tab2 = st.tabs(["Level 1", "Level 2"])
+    outputs = {k: Path(v) for k, v in st.session_state["step1_outputs"].items()}
 
-# -------------------------
-# LEVEL 1
-# -------------------------
-with tab1:
-    st.subheader("Level 1 — Upload 8 files")
+    st.success("Step 1 completed. Download outputs:")
 
-    colA, colB = st.columns(2, gap="large")
+    left, right = st.columns(2)
+    with left:
+        download_button("Download PASO_Output.csv", outputs["PASO_Output.csv"], "text/csv")
+        download_button("Download MEX_Output.csv", outputs["MEX_Output.csv"], "text/csv")
 
-    with colA:
-        f_syn_tsys = st.file_uploader("Synoptic — TSYS", type=["csv", "xlsx", "xls"], key="l1_syn_tsys")
-        f_syn_fiserv = st.file_uploader("Synoptic — Fiserv", type=["csv", "xlsx", "xls"], key="l1_syn_fiserv")
-        f_zoho_fees = st.file_uploader("Zoho — All Fees (Zoho_report)", type=["xlsx", "xls"], key="l1_zoho_fees")
-        f_zoho_wire = st.file_uploader("Zoho — Wireless (Wireless report)", type=["xlsx", "xls"], key="l1_zoho_wire")
+    with right:
+        download_button(
+            "Download Monthyly min and anual PCI without Step1 Output.xlsx",
+            outputs["Monthyly min and anual PCI without Step1 Output.xlsx"],
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        download_button(
+            "Download Valor_1ST_level_Output.xlsx",
+            outputs["Valor_1ST_level_Output.xlsx"],
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
 
-    with colB:
-        f_mex = st.file_uploader("MEX file", type=["xlsx", "xls", "csv"], key="l1_mex")
-        f_paso1 = st.file_uploader("PASO S1", type=["csv", "xlsx", "xls"], key="l1_paso1")
-        f_paso2 = st.file_uploader("PASO S2", type=["csv", "xlsx", "xls"], key="l1_paso2")
-        f_valor = st.file_uploader("Valor (ISO Report)", type=["xlsx", "xls"], key="l1_valor")
+    if "last_run_dir" in st.session_state:
+        st.info(f"Saved run folder: {st.session_state['last_run_dir']}")
 
-    st.markdown("---")
-    st.subheader("Select Month & Year")
 
-    now_year = pd.Timestamp.today().year
+def render_step2_downloads():
+    if "step2_outputs" not in st.session_state:
+        return
+
+    outputs2 = {k: Path(v) for k, v in st.session_state["step2_outputs"].items()}
+
+    st.success("Step 2 completed. Download outputs:")
+
     c1, c2 = st.columns(2)
     with c1:
-        month = st.selectbox("Month", MONTHS, index=MONTHS.index("October") if "October" in MONTHS else 0)
+        download_button(
+            "Download Monthly Min and annual PCI with Step1.xlsx",
+            outputs2["Monthly Min and annual PCI with Step1.xlsx"],
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
     with c2:
-        year = st.number_input("Year", min_value=2020, max_value=2100, value=int(now_year), step=1)
+        download_button(
+            "Download Valor_Final.xlsx",
+            outputs2["Valor_Final.xlsx"],
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
 
-    month_num = MONTHS.index(month) + 1
-    cutoff = end_of_month(int(year), month_num)
-    six_months_before = (cutoff - pd.DateOffset(months=6))  # notebook-style 6-month window
+    if "last_run_dir" in st.session_state:
+        st.info(f"Saved Step 2 outputs folder: {Path(st.session_state['last_run_dir']) / 'outputs_step2'}")
 
-    st.caption(f"Cutoff date (end of month): {cutoff.date()} | Six months before: {six_months_before.date()}")
 
-    required_l1 = [f_syn_tsys, f_syn_fiserv, f_zoho_fees, f_zoho_wire, f_mex, f_paso1, f_paso2, f_valor]
-    l1_ready = all(x is not None for x in required_l1)
+st.title("Final Notebook Runner (Streamlit UI)")
+st.caption("Same logic as your notebook. Uses persistent folders to avoid Windows file-lock issues.")
 
-    proceed1 = st.button("Proceed — Run Level 1", type="primary", disabled=not l1_ready)
+tab1, tab2 = st.tabs(["First Level Output (Step 1)", "Second Level Output (Step 2)"])
 
-    if proceed1:
+
+# ---------------------------
+# STEP 1
+# ---------------------------
+with tab1:
+    st.subheader("Step 1 Inputs")
+
+    c1, c2 = st.columns(2)
+
+    with c1:
+        syn_tsys = st.file_uploader("Synoptic_Tsys.csv", type=["csv"], key="syn_tsys")
+        syn_fiserv = st.file_uploader("Synoptic_Fiserv.csv (skiprows=1)", type=["csv"], key="syn_fiserv")
+        zoho_report = st.file_uploader("Zoho_report.xlsx (skiprows=6)", type=["xlsx", "xls"], key="zoho_report")
+        mex_09 = st.file_uploader("MEX_09.xlsx", type=["xlsx", "xls"], key="mex_09")
+
+    with c2:
+        paso_s1 = st.file_uploader("S1_09_3900.csv (skiprows=1)", type=["csv"], key="paso_s1")
+        paso_s2 = st.file_uploader("S2_09_1800.csv", type=["csv"], key="paso_s2")
+        valor_step1 = st.file_uploader("Valor Step1 October.xlsx", type=["xlsx", "xls"], key="valor_step1")
+        wireless = st.file_uploader("Wireless Report - New (IRIS).xlsx (skiprows=6)", type=["xlsx", "xls"], key="wireless")
+
+    st.markdown("---")
+    st.subheader("Month / Year")
+
+    default_year = int(pd.Timestamp.today().year)
+    mcol, ycol = st.columns(2)
+    with mcol:
+        selected_month = st.selectbox("Month", MONTH_LIST, index=pd.Timestamp.today().month - 1)
+    with ycol:
+        selected_year = st.number_input("Year", min_value=2020, max_value=2100, value=default_year, step=1)
+
+    required = [syn_tsys, syn_fiserv, zoho_report, mex_09, paso_s1, paso_s2, valor_step1, wireless]
+    can_run = all(x is not None for x in required)
+
+    run1 = st.button("Run Step 1", type="primary", disabled=not can_run)
+
+    if run1:
+        run_dir = new_run_dir()
+        in_dir = run_dir / "inputs"
+        out_dir = run_dir / "outputs"
+
+        input_paths = {
+            "synoptic_tsys": save_upload(syn_tsys, in_dir),
+            "synoptic_fiserv": save_upload(syn_fiserv, in_dir),
+            "zoho_report": save_upload(zoho_report, in_dir),
+            "mex_09": save_upload(mex_09, in_dir),
+            "paso_s1": save_upload(paso_s1, in_dir),
+            "paso_s2": save_upload(paso_s2, in_dir),
+            "valor_step1": save_upload(valor_step1, in_dir),
+            "wireless_report": save_upload(wireless, in_dir),
+        }
+
         try:
-            with st.spinner("Running Level 1 pipeline..."):
-                with tempfile.TemporaryDirectory() as td:
-                    in_dir = Path(td) / "inputs"
-                    out_dir = Path(td) / "outputs"
-                    in_dir.mkdir(parents=True, exist_ok=True)
-                    out_dir.mkdir(parents=True, exist_ok=True)
+            with st.spinner("Running Step 1 logic..."):
+                outputs, state = run_step1(
+                    input_paths=input_paths,
+                    selected_month=selected_month,
+                    selected_year=int(selected_year),
+                    output_dir=out_dir
+                )
 
-                    input_paths = {
-                        "synoptic_tsys": _save_upload(f_syn_tsys, in_dir),
-                        "synoptic_fiserv": _save_upload(f_syn_fiserv, in_dir),
-                        "zoho_report": _save_upload(f_zoho_fees, in_dir),
-                        "wireless_report": _save_upload(f_zoho_wire, in_dir),
-                        "mex": _save_upload(f_mex, in_dir),
-                        "paso_s1": _save_upload(f_paso1, in_dir),
-                        "paso_s2": _save_upload(f_paso2, in_dir),
-                        "valor": _save_upload(f_valor, in_dir),
-                    }
-
-                    outputs = run_step1(
-                        input_paths=input_paths,
-                        selected_month=month,
-                        selected_year=int(year),
-                        cutoff_date=cutoff,
-                        six_months_before=six_months_before,
-                        output_dir=out_dir
-                    )
-
-                    st.success("Level 1 completed. Download outputs below:")
-
-                    d1, d2 = st.columns(2)
-                    with d1:
-                        _download_button_from_path("Download: kept_mex_77.csv", outputs["mex_csv"], "text/csv")
-                        _download_button_from_path("Download: PASO.csv", outputs["paso_csv"], "text/csv")
-
-                    with d2:
-                        _download_button_from_path(
-                            "Download: Monthyly min and anual PCI without Step1.xlsx",
-                            outputs["monthly_min_no_step1_xlsx"],
-                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                        )
-                        _download_button_from_path(
-                            "Download: Valor_1ST_level_Output.xlsx",
-                            outputs["valor_level1_xlsx"],
-                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                        )
+            # Persist outputs so download clicks don't wipe the UI
+            st.session_state["step1_state"] = state
+            st.session_state["step1_outputs"] = {k: str(v) for k, v in outputs.items()}
+            st.session_state["last_run_dir"] = str(run_dir)
 
         except Exception as e:
-            st.error(f"Level 1 failed: {e}")
+            st.error(f"Step 1 failed: {e}")
+
+    # ALWAYS show downloads if step1 ran before (even after rerun)
+    render_step1_downloads()
 
 
-# -------------------------
-# LEVEL 2
-# -------------------------
+# ---------------------------
+# STEP 2
+# ---------------------------
 with tab2:
-    st.subheader("Level 2 — Upload 2 files")
+    st.subheader("Step 2 Inputs")
 
-    f_mm_step1 = st.file_uploader("Monthly Min — Step 1", type=["xlsx", "xls"], key="l2_mm_step1")
-    f_val_step1 = st.file_uploader("Valor — Step 1", type=["xlsx", "xls"], key="l2_val_step1")
+    if "step1_state" not in st.session_state:
+        st.warning("Run Step 1 first (Step 2 depends on Step 1 dataframes).")
 
-    required_l2 = [f_mm_step1, f_val_step1]
-    l2_ready = all(x is not None for x in required_l2)
+    mm_step1_source = st.file_uploader(
+        "Monthly_Minimum_and_PCI_with_Step1.xlsx (source file for ACA lookup)",
+        type=["xlsx", "xls"],
+        key="mm_step1_source"
+    )
+    valor_residuals = st.file_uploader(
+        "Residuals - Valor for Step 1.xlsx (skiprows=3)",
+        type=["xlsx", "xls"],
+        key="valor_residuals"
+    )
 
-    proceed2 = st.button("Proceed — Run Level 2", type="primary", disabled=not l2_ready)
+    can_run2 = ("step1_state" in st.session_state) and (mm_step1_source is not None) and (valor_residuals is not None)
+    run2 = st.button("Run Step 2", type="primary", disabled=not can_run2)
 
-    if proceed2:
+    if run2:
+        run_dir = Path(st.session_state.get("last_run_dir", str(new_run_dir())))
+        in_dir = run_dir / "inputs_step2"
+        out_dir = run_dir / "outputs_step2"
+        in_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        input_paths = {
+            "monthly_min_with_step1_source": save_upload(mm_step1_source, in_dir),
+            "valor_residuals": save_upload(valor_residuals, in_dir),
+        }
+
         try:
-            with st.spinner("Running Level 2 pipeline..."):
-                with tempfile.TemporaryDirectory() as td:
-                    in_dir = Path(td) / "inputs"
-                    out_dir = Path(td) / "outputs"
-                    in_dir.mkdir(parents=True, exist_ok=True)
-                    out_dir.mkdir(parents=True, exist_ok=True)
+            with st.spinner("Running Step 2 logic..."):
+                outputs2 = run_step2(
+                    input_paths=input_paths,
+                    step1_state=st.session_state["step1_state"],
+                    output_dir=out_dir
+                )
 
-                    input_paths = {
-                        "monthly_min_step1": _save_upload(f_mm_step1, in_dir),
-                        "valor_step1": _save_upload(f_val_step1, in_dir),
-                    }
-
-                    outputs = run_step2(
-                        input_paths=input_paths,
-                        output_dir=out_dir
-                    )
-
-                    st.success("Level 2 completed. Download outputs below:")
-
-                    d1, d2 = st.columns(2)
-                    with d1:
-                        _download_button_from_path(
-                            "Download: Mu.xlsx",
-                            outputs["mu_xlsx"],
-                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                        )
-                    with d2:
-                        _download_button_from_path(
-                            "Download: Valor_Final.xlsx",
-                            outputs["valor_final_xlsx"],
-                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                        )
+            # Persist outputs so download clicks don't wipe the UI
+            st.session_state["step2_outputs"] = {k: str(v) for k, v in outputs2.items()}
 
         except Exception as e:
-            st.error(f"Level 2 failed: {e}")
+            st.error(f"Step 2 failed: {e}")
+
+    # ALWAYS show downloads if step2 ran before
+    render_step2_downloads()
+
+
+# Optional cleanup UI (manual)
+st.markdown("---")
+with st.expander("🧹 Optional: Clear old run folders"):
+    st.write("If runs folder grows too big, delete older subfolders inside `runs/`.")
